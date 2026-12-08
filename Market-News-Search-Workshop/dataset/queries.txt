@@ -1,0 +1,15 @@
+# The queries the workshop can search by meaning (steps 03 and 04).
+# One per line. embed.py queries embeds each with the prefix 'search_query: '.
+#
+# Chosen by kind, so each search method shows what it does well and badly:
+#   exact terms: a product name, a security's name, a phrase companies use
+Blackwell
+senior notes due 2035
+share repurchase authorization
+#   meaning, in words the filings don't use
+executive leaving the company
+company borrowed money by selling bonds
+demand for AI chips
+#   both: common words that are also the filings' own vocabulary
+raised full-year guidance
+quarterly dividend

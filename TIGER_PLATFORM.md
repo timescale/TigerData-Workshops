@@ -480,6 +480,33 @@ pause with `alter_job(job_id, scheduled => false)`.
 On Tiger Cloud, jobs are owned by `tsdbadmin`, and a trigger on
 `_timescaledb_config.bgw_job` prevents any user creating or modifying jobs owned by another user.
 
+### Load a published file with client-side `\copy ... FROM PROGRAM`, and check the row count — `VERIFIED` (self-hosted)
+
+Server-side `COPY ... FROM '<file>'` and `COPY ... FROM PROGRAM` are not available on Tiger Cloud:
+the database user can't read server files or run server programs (`DOCUMENTED`, Tiger docs,
+*Insert data*, "Bulk insert with COPY"). psql's `\copy ... FROM PROGRAM` runs the command on the
+**client**, where psql runs, and streams its output through `COPY FROM STDIN`. So a file on a
+public URL loads in one statement with no download step, on Tiger Cloud and self-hosted alike, and
+the fetch stays outside the database (see the HTTP entry above):
+
+```sql
+\copy readings FROM PROGRAM 'curl -sfL https://example-bucket.s3.amazonaws.com/readings.csv.gz | gzip -dc' WITH (FORMAT csv, HEADER)
+```
+
+Use `curl -f`, so an HTTP error is a non-zero exit instead of an error page fed to `COPY`.
+
+**The failure mode: a program that fails between two rows leaves those rows loaded.** psql
+finishes the `COPY` with the rows it received, prints `COPY n`, and only then reports that the
+child process failed. Measured with psql 18 against PostgreSQL 18.6
+(`timescale/timescaledb-ha:pg18.6-ts2.31.0`), with a command that emitted 3 complete CSV rows and
+then ran `exit 1`: `COPY 3`, then `child process exited with exit code 1`, and the table kept all 3
+rows. A stream cut in the middle of a row fails on the server instead (`unterminated CSV quoted
+field`) and keeps nothing, and a 404 under `curl -f` keeps nothing. With `ON_ERROR_STOP` the
+script stops, but the partial rows stay. So follow every such load with a row-count check
+against a known value. Wrapping the `\copy` in `BEGIN`/`COMMIT` doesn't help: the failure
+happens in the client, the server transaction isn't aborted, and in the same test `COMMIT`
+succeeded and kept the 3 rows.
+
 ### `tsdbadmin` is not a superuser — `DOCUMENTED`
 
 It has `CREATEROLE` (so multi-tenant role demos work) but cannot disable triggers in internal
@@ -856,6 +883,27 @@ SELECT COALESCE((SELECT id::text FROM t ORDER BY name LIMIT 1), '00000000-0000-0
 \gset
 ```
 
+### psql: a pasted `\set` swallows the SQL pasted with it — `VERIFIED`
+
+psql 18.6 with readline turns bracketed paste on (`ESC[?2004h`). A terminal then delivers a
+multi-line paste as one line, and a meta-command reads to the end of its line. Pasting this block
+into interactive psql:
+
+```sql
+\set q 'some words'
+
+SELECT ... to_bm25query(:'q', 'my_idx') ... ;
+```
+
+runs no query. It sets `q` to `some wordsSELECT...;`, every argument concatenated with its spaces
+removed. `psql -f` reads the same text line by line and works, so a file tests clean while the
+README's copy of it fails. Reproduced 2026-12-07 by sending the block through `expect` inside
+`ESC[200~ … ESC[201~` to `docker exec -it <container> psql`. The same text sent without the
+markers worked.
+
+In a README, give each meta-command its own code block, and tell the reader to paste the blocks
+one at a time. To check, run `\echo :q` after the paste.
+
 ### `DROP SCHEMA public CASCADE` destroys TimescaleDB — `VERIFIED`
 
 TimescaleDB installs its objects into `public`, so this apparently-clean reset takes the extension with
@@ -1031,6 +1079,247 @@ reference. A lateral join against a column silently degrades to a full scan. Alw
 demos and look for `Index Scan ... ORDER BY (col <-> '...'::geography)`.
 
 ---
+
+## Search extensions: `pg_textsearch` (BM25) and `pg_vectorsearch` (PRISM)
+
+**Environment** for the entries below: `timescale/timescaledb-ha:pg18.6-ts2.31.0` on arm64 and amd64,
+and a Tiger Cloud service on PostgreSQL 18.7, all with `pg_textsearch` 1.5.1, `pg_vectorsearch`
+0.1.0 and `vector` 0.8.7, measured 2026-11-30. The corpus was 724 passages of about 350 words with
+768-dim unit-length embeddings, PRISM `nlist` 26. Both extensions are young: re-check an entry
+against a newer version before quoting it.
+
+### Which Docker images ship the search extensions — `VERIFIED`
+
+Read from each image's `/usr/share/postgresql/<major>/extension/*.control` on 2026-11-30:
+
+| Image tag | `pg_textsearch` | `pg_vectorsearch` | `vector` |
+|---|---|---|---|
+| `timescale/timescaledb-ha:pg17.10-ts2.29.1` | 1.3.0 | **absent** | yes |
+| `timescale/timescaledb-ha:pg18.6-ts2.31.0` | 1.5.1 | 0.1.0 | 0.8.7 |
+| `timescale/timescaledb-ha:pg18.7-ts2.32.1` | 1.5.1 | 0.1.0 | 0.8.7 |
+
+A workshop that uses PRISM needs a **PostgreSQL 18** image. In these images `pg_textsearch` is
+preloaded (`shared_preload_libraries = timescaledb,pg_textsearch`) and `pg_vectorsearch` isn't, which
+matches Tiger Cloud. Tiger Cloud's `pg_available_extension_versions` listed only `pg_vectorsearch`
+0.1.0 on the same day, although upstream released 0.2.0 on 2026-11-20. Check a tag with:
+
+```bash
+docker run --rm --entrypoint sh <image> -c 'cd /usr/share/postgresql/*/extension; grep -H default_version pg_textsearch.control pg_vectorsearch.control vector.control'
+```
+
+### A NULL query vector in a PRISM index scan crashes the backend — `VERIFIED` (self-hosted)
+
+When the query vector is NULL **at execution time** and the planner chose the PRISM index, the
+backend dies with signal 11, and PostgreSQL restarts every session on the server. The common way to
+get there is a scalar subquery that finds no row, for example a lookup of a stored query by a
+mistyped key:
+
+```sql
+SELECT id FROM documents
+ORDER BY embedding <=> (SELECT embedding FROM saved_queries WHERE name = 'typo')
+LIMIT 5;
+-- server closed the connection unexpectedly
+-- server log: client backend (PID …) was terminated by signal 11: Segmentation fault
+```
+
+It reproduced on both 18.6 and 18.7 images (0.1.0). A literal `NULL::vector` and a prepared
+statement executed with a NULL parameter did not crash, and neither did any form when the planner
+picked a sequential scan instead (300 rows; it needed `SET enable_seqscan = off` to reach the
+index). This is upstream [pg_vectorsearch#377](https://github.com/timescale/pg_vectorsearch/issues/377),
+closed 2026-10-21, after 0.1.0. On Tiger Cloud the version is the same 0.1.0, so the crash is
+`ASSUMED` there; we didn't trigger it on a shared service on purpose.
+
+**Pattern that can't produce the NULL:** start from the row that holds the query vector, and run
+the nearest-neighbour scan in a `LATERAL` subquery. With a `NOT NULL` vector column, a missing key
+gives zero rows instead of a NULL, and the plan is still a PRISM index scan:
+
+```sql
+SELECT p.id, p.distance
+  FROM saved_queries q
+ CROSS JOIN LATERAL (SELECT id, embedding <=> q.embedding AS distance
+                       FROM documents ORDER BY distance LIMIT 5) p
+ WHERE q.name = :'name';
+-- Nested Loop -> Seq Scan on saved_queries q -> Limit -> Index Scan using documents_prism_idx
+--                                                         Order By: (embedding <=> q.embedding)
+```
+
+A `WHERE EXISTS (…)` guard on the scalar-subquery form also works (the plan gets a `One-Time
+Filter` above the index scan), but it is easier to get wrong.
+
+### PRISM's default results depend on the `LIMIT` — `VERIFIED`
+
+With default settings (`prism.nprobe` and `prism.rerank_pool` both automatic), the re-rank pool is
+sized from the query's `LIMIT`. So the same query returns a **different top 5** depending on how many
+rows it asks for. Measured against the exact answer (`SET enable_indexscan = off`) over 14 queries,
+724 rows, `nlist` 26, auto `nprobe` 10:
+
+| Query | Rows matching the exact top k |
+|---|---|
+| `LIMIT 5` | 67 of 70 |
+| `LIMIT 10` | 130 of 140 |
+| `LIMIT 20` | 280 of 280 (exact) |
+
+For the `LIMIT 10` case, `prism.rerank_pool = -1` alone gave 135 of 140, `prism.nprobe = 26` (every
+cluster) alone gave 135, and both together 140. For `LIMIT 5` over a subset of 8 queries, either
+setting alone gave 40 of 40, as did taking the first 5 of a `LIMIT 20`.
+
+**Corrected 2026-12-07: a larger `LIMIT` is not a general fix.** On a bigger table the misses come
+from clusters the search skips, not from the pool, and asking for more rows doesn't help. Same
+model, 8 queries, 23,844 rows (`nlist` 169 auto, `nprobe` 10 auto), `pg18.6-ts2.31.0`, remeasured
+2026-12-08 (the first measurement, on 10,481 of the same rows, gave the same pattern: 38 of 40,
+75 of 80, 146 of 160):
+
+| Query | Rows matching the exact top k |
+|---|---|
+| `LIMIT 5` | 37 of 40 |
+| `LIMIT 10` | 72 of 80 |
+| `LIMIT 20` | 145 of 160 |
+| `LIMIT 50` | 350 of 400 |
+| first 5 of a `LIMIT 20` or of a `LIMIT 50` | 37 of 40 (no better than `LIMIT 5`) |
+
+There, `prism.nprobe = 40` gave 40 of 40 at `LIMIT 5` (`nprobe = 20`: 39) and 397 of 400 at
+`LIMIT 50`, and `prism.rerank_pool = -1` gave 40 of 40 at `LIMIT 5`. Recall falls as the `LIMIT`
+grows, which matters for a query that takes a long candidate list and aggregates it, such as
+grouping the top 50 sentences by their parent passage. An earlier version of this entry said that a fusion query taking the top
+20 from each list gets exact vector results with no setting changed; that held only for the 724-row
+table above. Consequences:
+
+- Don't compare "top 5" against "top 10" from separate queries and expect the first 5 to agree.
+- Whether a larger `LIMIT` improves the first rows depends on the data and on `nlist`. Measure it;
+  don't rely on it.
+
+Measure recall with the same `LIMIT` your application uses. The check is the comparison above: the
+same query with `SET enable_indexscan = off` gives the exact answer.
+
+### PRISM builds are identical across CPU architectures — `VERIFIED`
+
+A serial build (`max_parallel_maintenance_workers = 0`) of a table rewritten in key order by
+`CLUSTER` gave the same index on arm64 (native) and amd64 (emulated) Docker containers of
+`pg18.6-ts2.31.0`, and on Tiger Cloud (PostgreSQL 18.7, arm64): the same `nlist`, the same top 20 for
+14 queries, the same `LIMIT 5` misses, compared by md5 of the result ids. So expected outputs pasted
+from one machine hold for attendees on another, as long as the build is serial and the row order is
+fixed. Without `CLUSTER`, a bulk load can leave rows out of file order, and k-means samples a
+different set of rows.
+
+### Tiger Cloud's `EXPLAIN` prints an extra `Allocated Memory` line — `VERIFIED`
+
+On Tiger Cloud (PostgreSQL 18.7, 2026-11-30), `EXPLAIN (COSTS OFF)` of an index scan ended with a
+line that self-hosted PostgreSQL 18.6 doesn't print:
+
+```
+ Allocated Memory: allocated_by_plan=100kB base_allocation=3388kB
+```
+
+The plan nodes above it were identical. A workshop that pastes `EXPLAIN` output as its expected
+result should say so, or an attendee on Tiger Cloud sees a mismatch.
+
+### `bm25` index options: `k1` is 0.1 to 10, `b` is 0 to 1 — `VERIFIED`
+
+The Tiger docs show `k1 = 1.2, b = 0.75` but give no limits. pg_textsearch 1.5.1 (self-hosted,
+PostgreSQL 18.6) enforces them as reloption bounds, and an out-of-range value fails the
+`CREATE INDEX`:
+
+```
+ERROR:  value 0 out of bounds for option "k1"
+DETAIL:  Valid values are between "0.100000" and "10.000000".
+ERROR:  value 1.1 out of bounds for option "b"
+DETAIL:  Valid values are between "0.000000" and "1.000000".
+```
+
+Both ends of `b` are accepted (0 turns length normalization off, 1 applies it fully). `k1` can't
+be 0, so repetition always counts for something.
+
+The scoring follows the textbook BM25 term-frequency curve, `tf × (k1 + 1) / (tf + k1)` at
+average length. Measured with `b = 0` on a 6-row table, scores for 2 and 5 uses of a word relative
+to 1 use were 1.05 and 1.08 at `k1 = 0.1`, 1.38 and 1.77 at `k1 = 1.2`, and 1.83 and 3.67 at
+`k1 = 10`: exactly the formula's values.
+
+`b` follows the same formula, with `k1` scaled by `1 − b + b × length / average length`.
+Measured with `k1 = 1.2` on an 11-row table (average length 4 terms, from the build `NOTICE`),
+one use of a word in passages at 0.5, 2 and 4 times the average length scored 1.26, 0.71 and 0.45
+of the average-length score at `b = 0.75`, and 1.38, 0.65 and 0.38 at `b = 1`. At `b = 0` all
+were 1.00. To re-check on a newer version, run
+`CREATE INDEX ... USING bm25 (...) WITH (k1 = 0)` inside `BEGIN; ... ROLLBACK;` and read the
+`DETAIL` line.
+
+### `bm25` `text_config`: required, schema-qualify custom configs, and `ALTER` does nothing until `REINDEX` — `VERIFIED` (self-hosted)
+
+Measured on pg_textsearch 1.5.1, `timescale/timescaledb-ha:pg18.6-ts2.31.0`, 2026-12-07, on a
+3-row scratch table. Not yet repeated on Tiger Cloud.
+
+`text_config` names an ordinary PostgreSQL text search configuration (`pg_ts_config`), and the
+query text goes through the index's configuration as well. Four behaviours the Tiger docs don't
+state:
+
+- **It is required.** There's no fallback to `default_text_search_config`:
+  `ERROR: text_config parameter is required for bm25 indexes`. An unknown name fails the
+  `CREATE INDEX` with `text search configuration "<name>" does not exist`.
+- **A custom configuration must be schema-qualified.** `CREATE TEXT SEARCH CONFIGURATION
+  public.my_english (COPY = english)` then `WITH (text_config = 'my_english')` fails with
+  `does not exist`, though `public` is on the `search_path` and `to_tsvector('my_english', ...)`
+  works. `'public.my_english'` builds. The built-in ones resolve unqualified (`'french'`) or as
+  `'pg_catalog.french'`.
+- **`ALTER INDEX ... SET (text_config = ...)` fails silently.** It returns `ALTER INDEX` and
+  `pg_class.reloptions` shows the new value, but scoring keeps the configuration the index was
+  built with, in the same session and in a new one. An index built with `english` and altered to
+  `simple` still matched "repurchased" for the query "repurchase" (score −0.93, unchanged). After
+  `REINDEX INDEX` the build `NOTICE` reported `Using text search configuration: simple` and the
+  query stopped matching. So `reloptions` can't tell you which configuration an index uses.
+  The build `NOTICE` can, and so can a probe query whose result depends on stemming.
+- **A query of only stop words matches nothing.** On an `english` index, `'the'` scored 0 on every
+  row.
+
+PostgreSQL 18.6 ships 30 configurations. `simple` lowercases only. 15 languages stem and drop stop
+words (danish, dutch, english, finnish, french, german, hungarian, italian, nepali, norwegian,
+portuguese, russian, spanish, swedish, turkish). 14 stem only, because PostgreSQL has no stop-word
+file for them (arabic, armenian, basque, catalan, estonian, greek, hindi, indonesian, irish,
+lithuanian, romanian, serbian, tamil, yiddish). To check another version, read `dictinitoption`
+for the `word` token:
+
+```sql
+SELECT c.cfgname, d.dictinitoption
+  FROM pg_ts_config c
+  JOIN pg_ts_config_map m ON m.mapcfg = c.oid
+   AND m.maptokentype = (SELECT tokid FROM ts_token_type('default') WHERE alias = 'word')
+  JOIN pg_ts_dict d ON d.oid = m.mapdict
+ ORDER BY 1;
+```
+
+`hindi` and `russian` map Latin-script words (`asciiword`) to `english_stem`, so English words
+inside Hindi or Russian text get English stemming and stop words.
+
+### Split text into sentences losslessly in SQL: mark, then split — `VERIFIED` (self-hosted)
+
+An embedding of a long document averages a dozen topics, and a search result can't show which part
+matched. Search sentences instead: store each sentence with its own embedding, keyed by
+`(document_id, sentence_number)`, and keep the document as that grouping key, with no table of its
+own. The split can be lossless, so
+`string_agg(sentence, '' ORDER BY sentence_number)` gives back the document byte for byte.
+`regexp_split_to_table` drops the delimiter, so split on an inserted marker instead:
+
+```sql
+regexp_split_to_table(
+  regexp_replace(body,
+                 '((?<!\m(?:Mr|Ms|Dr|Inc|Co|Corp|vs|Jan|Feb|Aug|[A-Z]))[.!?]["”’)]*[ \t]+(?=["“A-Z0-9])|\n+)',
+                 '\1' || chr(1), 'g'),
+  chr(1)) WITH ORDINALITY AS s(sentence, n)
+```
+
+The marker goes *after* the captured stop and its whitespace, so each sentence keeps its trailing
+whitespace. PostgreSQL's regex engine supports the lookbehind, `\m` (word start) inside it, and the
+lookahead. Drop the empty piece after a final marker (`WHERE sentence <> ''`); no other piece is
+empty. Check first that the text never contains the marker character.
+
+Measured on PostgreSQL 18.6, 2026-12-07: 724 documents of about 350 words gave 23,844 pieces, and
+all 724 rebuilt exactly, also after a round trip through a gzipped CSV (`COPY ... CSV` keeps
+trailing spaces in unquoted fields). Without the abbreviation lookbehind, "Mr.", "Inc.", "Aug."
+and single initials ("K. Smith") cut sentences apart. Most pieces are table cells and headings; embed
+only pieces of 8 words or more (44% here) and store NULL for the rest; PRISM leaves NULL rows out of
+the index, so semantic search never returns them, and keyword search still finds them. Rounding
+the vectors to 4 decimal places halves a gzipped 768-dim CSV (1.5 KB per vector against 3.3 KB at
+full precision). Each component is then off by at most 0.00005, which moves a cosine distance by
+about 0.00003 (computed, not measured): enough to swap two results that tie to 4 decimal places.
+Take expected outputs from the rounded data.
 
 ## Open questions to resolve
 
