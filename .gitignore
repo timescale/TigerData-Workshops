@@ -16,3 +16,6 @@ BlockChain-Workshop/*.csv.gz
 TimeSeries-Workshop-Finance/tutorial_sample_*.csv
 TimeSeries-Workshop-Finance/crypto_sample.zip
 TimeSeries-Workshop-Wind-Energy/grafana-geojson/wind-regions.geojson
+Market-News-Search-Workshop/_data/
+Market-News-Search-Workshop/dataset/raw/
+Market-News-Search-Workshop/dataset/sec-8k-*.csv.gz

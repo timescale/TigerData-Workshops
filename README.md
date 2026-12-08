@@ -85,6 +85,18 @@ each dashboard reads it. Self-generating data.
 
 **[>> Go to the Wind Energy Workshop](./TimeSeries-Workshop-Wind-Energy)**
 
+### 11. Market News Search
+
+Keyword, semantic and hybrid search over 23,844 sentences of real SEC 8-K filings (earnings, executive
+changes, debt offerings) by 40 large-cap companies, all in plain SQL. Builds a BM25 index with
+`pg_textsearch` and a PRISM vector index with `pg_vectorsearch`, shows where each method fails (a
+press-release contact named Ken Bond tops a keyword search for "bonds"; semantic search pads a product
+name's one match with noise), searches sentences but returns passages, then merges both with Reciprocal
+Rank Fusion in one query. Runs on a local TimescaleDB Docker container with `psql`, and unchanged on
+Tiger Cloud. Downloads its own data (37 MB, with the embeddings precomputed).
+
+**[>> Go to the Market News Search Workshop](./Market-News-Search-Workshop)**
+
 ## Getting Started
 
 To get started, navigate to the directory of the workshop you are interested in and follow the instructions in its respective `README.md` file.
