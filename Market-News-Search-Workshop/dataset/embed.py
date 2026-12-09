@@ -4,11 +4,11 @@
 Maintainer tooling. Attendees never run this: the published files already hold
 every embedding, and the workshop itself is SQL only.
 
-    embed.py sentences  embed every row of sec8k_build_sentences that has no embedding (resumable)
+    embed.py passages   embed rows of sec8k_build_passages that have none (resumable)
     embed.py queries    embed each line of queries.txt into sec8k_build_queries
-    embed.py check      re-embed 3 stored sentences and compare with the database
+    embed.py check      re-embed 3 stored passages and compare with the database
 
-The model wants a task prefix: 'search_document: ' for sentences and
+The model wants a task prefix: 'search_document: ' for passages and
 'search_query: ' for queries. Vectors are stored at unit length, so cosine
 distance (<=>) ranks them.
 """
@@ -23,13 +23,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 _model = None
 
 
-def embed(texts, prefix, batch_size=4):
+def embed(texts, prefix):
     """Return an (n, 768) numpy array of unit-length vectors."""
     global _model
     if _model is None:
         _model = TextEmbedding(MODEL, threads=4)
     # batch_size 16 was killed for low memory on a 24 GB laptop (passages up to 1,200 words)
-    v = np.array(list(_model.embed([prefix + t for t in texts], batch_size=batch_size)), dtype=np.float32)
+    v = np.array(list(_model.embed([prefix + t for t in texts], batch_size=4)), dtype=np.float32)
     return v / np.linalg.norm(v, axis=1, keepdims=True)
 
 
@@ -47,23 +47,20 @@ def connect():
     return psycopg2.connect("" if os.environ.get("PGHOST") or not url else url)
 
 
-def sentences(cur, conn):
-    # Sentences are short (most under 40 words), so a larger batch than the
-    # default fits in memory.
-    cur.execute("SELECT count(*) FROM sec8k_build_sentences WHERE embedding IS NULL")
+def passages(cur, conn):
+    cur.execute("SELECT count(*) FROM sec8k_build_passages WHERE embedding IS NULL")
     todo = cur.fetchone()[0]; done = 0; t0 = time.time()
-    print(f"Embedding {todo} sentences with {MODEL}", flush=True)
+    print(f"Embedding {todo} passages with {MODEL}", flush=True)
     while True:
-        cur.execute("SELECT passage_id, sentence_number, sentence FROM sec8k_build_sentences "
-                    "WHERE embedding IS NULL ORDER BY passage_id, sentence_number LIMIT 500")
+        cur.execute("SELECT id, content FROM sec8k_build_passages WHERE embedding IS NULL ORDER BY id LIMIT 100")
         rows = cur.fetchall()
         if not rows:
             break
-        vecs = embed([t for _, _, t in rows], "search_document: ", batch_size=32)
+        vecs = embed([c for _, c in rows], "search_document: ")
         psycopg2.extras.execute_values(cur,
-            "UPDATE sec8k_build_sentences s SET embedding = v.e::vector "
-            "FROM (VALUES %s) v(pid, n, e) WHERE s.passage_id = v.pid AND s.sentence_number = v.n",
-            [(p, n, lit(e)) for (p, n, _), e in zip(rows, vecs)])
+            "UPDATE sec8k_build_passages p SET embedding = v.e::vector "
+            "FROM (VALUES %s) v(id, e) WHERE p.id = v.id",
+            [(i, lit(e)) for (i, _), e in zip(rows, vecs)])
         conn.commit(); done += len(rows)
         print(f"  {done}/{todo}, {time.time()-t0:.0f}s", flush=True)
 
@@ -81,18 +78,17 @@ def queries(cur, conn):
 
 
 def check(cur, conn):
-    cur.execute("SELECT passage_id, sentence_number, sentence, embedding::text FROM sec8k_build_sentences "
-                "WHERE embedding IS NOT NULL ORDER BY passage_id, sentence_number LIMIT 3")
+    cur.execute("SELECT id, content, embedding::text FROM sec8k_build_passages ORDER BY id LIMIT 3")
     rows = cur.fetchall()
-    vecs = embed([t for _, _, t, _ in rows], "search_document: ", batch_size=1)
-    for (p, n, _, stored), v in zip(rows, vecs):
+    vecs = embed([c for _, c, _ in rows], "search_document: ")
+    for (i, _, stored), v in zip(rows, vecs):
         s = np.array([float(x) for x in stored.strip("[]").split(",")])
-        print(f"sentence {p}/{n}: cosine similarity to stored embedding = {float(s @ v):.6f}")
+        print(f"passage {i}: cosine similarity to stored embedding = {float(s @ v):.6f}")
 
 
 if __name__ == "__main__":
     action = sys.argv[1] if len(sys.argv) > 1 else ""
-    fn = {"sentences": sentences, "queries": queries, "check": check}.get(action)
+    fn = {"passages": passages, "queries": queries, "check": check}.get(action)
     if fn is None:
         sys.exit(__doc__)
     with connect() as conn, conn.cursor() as cur:

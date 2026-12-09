@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 #
-# reset_demo.sh: rebuild the Market News Search tables from scratch.
+# reset_demo.sh: rebuild the Market News Search workshop from scratch.
 #
-# Orchestration only. It runs the SQL steps in order with psql; 01_load.sql
-# streams the two data files from S3. It computes no data: the files hold
-# every sentence and embedding, and all the rest is SQL.
+# Orchestration only. It downloads the two data files once (checking their
+# SHA-256) and runs the SQL steps in order with psql. It computes no data:
+# the files hold every passage and embedding, and all the rest is SQL.
 #
 #   ./reset_demo.sh              rebuild (asks before it starts)
 #   ./reset_demo.sh --yes        rebuild without asking
-#   ./reset_demo.sh --teardown   drop the sec8k_* tables and display functions
+#   ./reset_demo.sh --teardown   drop the workshop's tables and function
 #   ./reset_demo.sh --help
 #
 set -euo pipefail
@@ -19,6 +19,16 @@ REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 # every workshop.
 if [ -f "$SCRIPT_DIR/.env" ]; then ENV_FILE="$SCRIPT_DIR/.env"; else ENV_FILE="$REPO_ROOT/.env"; fi
 
+# The data: 724 passages of SEC 8-K filings (2026-07-01 to 2026-09-29) with
+# their embeddings, and the 8 workshop queries with theirs. dataset/README.md
+# shows how both are made. Pinned by checksum, so every attendee loads the
+# data the expected outputs were made from.
+BASE_URL="${SEC8K_DATA_URL:-https://timescale-demo-data.s3.us-east-1.amazonaws.com/market-news-search}"
+PASSAGES_FILE="sec-8k-2026q3-passages-nomic768.csv.gz"
+PASSAGES_SHA256="f62ab762ac12122f29ee41368501658530c32740ffc1ccac505991a3fe85e09d"
+QUERIES_FILE="sec-8k-2026q3-queries-nomic768.csv.gz"
+QUERIES_SHA256="e2f04df5be74a734175f097b9dfe4a114df9aeaf13af13cc649776edfba67ea4"
+DATA_DIR="$SCRIPT_DIR/_data"
 
 ASSUME_YES="no"
 TEARDOWN="no"
@@ -35,21 +45,21 @@ die()   { printf '%s%s%s\n' "$C_RED" "$*" "$C_RESET" >&2; exit 1; }
 
 usage() {
   cat <<'EOF'
-reset_demo.sh: rebuild the Market News Search tables
+reset_demo.sh: rebuild the Market News Search workshop
 
 USAGE
   ./reset_demo.sh [options]
 
 OPTIONS
-  --teardown   Drop sec8k_sentences, sec8k_queries and the sec8k_* display
-               functions, and nothing else. The extensions stay, because other
-               workshops on the same database may use them. Does not rebuild.
+  --teardown   Drop sec8k_passages, sec8k_queries and the two display helpers, and
+               nothing else. The extensions stay, because other workshops on
+               the same database may use them. Does not rebuild.
   --yes, -y    Do not ask for confirmation.
   --help, -h   Show this.
 
 DATA
-  01_load.sql streams two files (about 37 MB) from S3 with curl and gzip.
-  Nothing is saved to disk.
+  The first run downloads two files (about 3 MB) into _data/ and checks
+  their SHA-256. Set SEC8K_DATA_URL to download from somewhere else.
 
 ENVIRONMENT
   Read from ./.env if present, otherwise ../.env (the repo root). Either the
@@ -71,9 +81,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-for tool in psql curl gzip; do
-  command -v "$tool" >/dev/null 2>&1 || die "$tool not found on PATH."
-done
+command -v psql >/dev/null 2>&1 || die "psql not found on PATH."
 
 if [ -f "$ENV_FILE" ]; then
   set -a
@@ -111,11 +119,11 @@ confirm() {
 }
 
 if [ "$TEARDOWN" = "yes" ]; then
-  confirm "Drop the sec8k_* tables and display functions in $SERVER?"
-  # The reset block of 01_load.sql is the one list of what these files create.
+  confirm "Drop the sec8k_* tables and the two display helpers in $SERVER?"
+  # The reset block of 01_load.sql is the one list of what this workshop owns.
   sed -n '/^-- ## Reset/,/^-- ## Extensions/p' "$SCRIPT_DIR/01_load.sql" | grep -E '^DROP ' \
     | psql_run -X -q -v ON_ERROR_STOP=1 >/dev/null
-  ok "  dropped sec8k_sentences, sec8k_queries, sec8k_preview() and sec8k_highlight()"
+  ok "  dropped sec8k_queries, sec8k_passages, sec8k_preview() and sec8k_highlight()"
   exit 0
 fi
 
@@ -129,7 +137,30 @@ ok "  PostgreSQL 18+, with vector, pg_textsearch and pg_vectorsearch available"
 
 confirm "This drops and rebuilds the sec8k_* tables in $SERVER. Continue?"
 
-# psql -f below names the SQL files relative to this directory.
+head1 "Data"
+sha256_of() {
+  if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | cut -d' ' -f1
+  else sha256sum "$1" | cut -d' ' -f1; fi
+}
+mkdir -p "$DATA_DIR"
+fetch() {  # fetch <file> <sha256>
+  local file="$DATA_DIR/$1" got
+  if [ ! -f "$file" ] || [ "$(sha256_of "$file")" != "$2" ]; then
+    say "  downloading $BASE_URL/$1"
+    curl -fL --retry 5 -o "$file.part" "$BASE_URL/$1" || die "Download failed: $BASE_URL/$1"
+    mv "$file.part" "$file"
+  fi
+  got="$(sha256_of "$file")"
+  [ "$got" = "$2" ] || die "Checksum mismatch for $file
+  expected $2
+  got      $got
+Delete the file and run this script again."
+  ok "  _data/$1: checksum verified"
+}
+fetch "$PASSAGES_FILE" "$PASSAGES_SHA256"
+fetch "$QUERIES_FILE" "$QUERIES_SHA256"
+
+# \copy in 01_load.sql reads _data/... relative to the working directory.
 cd "$SCRIPT_DIR"
 
 head1 "SQL steps"
@@ -147,9 +178,9 @@ done
 
 head1 "Verification"
 psql_run -X -v ON_ERROR_STOP=1 -c "
-SELECT (SELECT count(*) FROM sec8k_sentences) AS sentences,
-       (SELECT count(*) FROM sec8k_queries)   AS queries,
+SELECT (SELECT count(*) FROM sec8k_passages) AS passages,
+       (SELECT count(*) FROM sec8k_queries)  AS queries,
        (SELECT string_agg(indexrelid::regclass::text, ', ' ORDER BY 1) FROM pg_index
-         WHERE indrelid = 'sec8k_sentences'::regclass AND NOT indisunique) AS search_indexes"
+         WHERE indrelid = 'sec8k_passages'::regclass AND NOT indisprimary) AS search_indexes"
 
 ok "Done in $(( $(date +%s) - START ))s. Start reading at 01_load.sql, or follow the README."

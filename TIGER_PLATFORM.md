@@ -1242,6 +1242,29 @@ were 1.00. To re-check on a newer version, run
 `CREATE INDEX ... USING bm25 (...) WITH (k1 = 0)` inside `BEGIN; ... ROLLBACK;` and read the
 `DETAIL` line.
 
+### `bm25` indexes take expressions, partial `WHERE` and `text[]` since 1.1.0 — `VERIFIED` (self-hosted)
+
+Material from the 1.0 release, such as a blog post on it, lists "no expression indexing" as a
+limit. That stopped being true in 1.1.0. The Tiger docs page *Optimize full text search with BM25*
+has a section, "Index expressions, subsets of rows, and arrays", marked "Since pg_textsearch
+v1.1.0". It covers an expression such as `(title || ' ' || body)` or a JSONB field, a partial
+index with `WHERE`, and a `text[]` column scored as one flattened document. One expression per
+index still holds, so to search several fields, concatenate them in the expression.
+
+Checked on 1.5.1 (`timescale/timescaledb-ha:pg18.6-ts2.31.0`, 2026-12-09). The index builds
+from the expression, and a query must repeat the same expression on the left of `<@>`:
+
+```sql
+CREATE INDEX docs_bm25_idx ON docs USING bm25 ((title || ' ' || body)) WITH (text_config = 'english');
+SELECT id FROM docs
+ ORDER BY (title || ' ' || body) <@> to_bm25query('departure', 'docs_bm25_idx') LIMIT 5;
+```
+
+The partial-index and `text[]` forms are `DOCUMENTED` only. Before relying on any of these
+forms, check the version on the target service with
+`SELECT extversion FROM pg_extension WHERE extname = 'pg_textsearch';`. It must be 1.1.0 or
+later.
+
 ### `bm25` `text_config`: required, schema-qualify custom configs, and `ALTER` does nothing until `REINDEX` — `VERIFIED` (self-hosted)
 
 Measured on pg_textsearch 1.5.1, `timescale/timescaledb-ha:pg18.6-ts2.31.0`, 2026-12-07, on a

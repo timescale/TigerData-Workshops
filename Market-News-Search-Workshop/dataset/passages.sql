@@ -1,9 +1,7 @@
--- Dataset build, step 3: group each filing's paragraphs into passages of
--- about 350 words, on line breaks, so a passage never cuts a paragraph in
--- half. Each passage starts with the filing's title. sentences.sql then
--- splits the passages into sentences, which are what the workshop searches;
--- passage_id and sentence_number keep the grouping, so a passage can be
--- rebuilt from its sentences.
+-- Dataset build, step 2: split each filing into passages of about 350 words
+-- (about 500 tokens for the embedding model), on line breaks, so a passage
+-- never cuts a paragraph in half. Each passage starts with the filing's
+-- title, so it names the company and the event even when read on its own.
 -- Maintainer tooling. Attendees never run this; they load the published file.
 SET client_min_messages = warning;
 DROP TABLE IF EXISTS sec8k_build_passages;
@@ -15,7 +13,8 @@ CREATE TABLE sec8k_build_passages (
   accepted_at   TIMESTAMPTZ NOT NULL,
   items         TEXT[],
   words         INT,
-  content       TEXT NOT NULL
+  content       TEXT NOT NULL,
+  embedding     VECTOR(768)             -- nomic-embed-text-v1.5, written by embed.py
 );
 
 WITH paras AS (
