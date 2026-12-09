@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-search.py: search the 8-K filings with any text.
+search.py: search the 8-K passages with your own words.
 
 Steps 03 and 04 can search by meaning only with the 8 queries in
 sec8k_queries, because SQL can't run the embedding model. This script can: it
@@ -15,9 +15,6 @@ Show all three rankings (keyword, semantic and hybrid):
 Show one ranking, or more rows:
 
     python search.py "new credit facility with banks" --mode semantic -k 10
-
-Keyword search returns sentences, as step 02 does. Semantic and hybrid
-search return passages, as steps 03 and 04 do.
 
 With no query, it asks for one query after another (an empty line quits):
 
@@ -43,9 +40,9 @@ from fastembed import TextEmbedding
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # The model that made every embedding in the data files. A query must be
-# embedded by the same model, or its distances to the sentences mean nothing.
+# embedded by the same model, or its distances to the passages mean nothing.
 # nomic-embed-text-v1.5 also expects a task prefix: 'search_query: ' for a
-# query, 'search_document: ' for the sentences (dataset/embed.py).
+# query, 'search_document: ' for the passages (dataset/embed.py).
 MODEL = "nomic-ai/nomic-embed-text-v1.5"
 QUERY_PREFIX = "search_query: "
 # Downloaded on first use (about 0.5 GB) and kept here; _data/ is gitignored.
@@ -55,72 +52,61 @@ MODEL_CACHE = os.path.join(HERE, "_data", "models")
 # Keyword search: step 02's query. %(q)s is your text.
 # ---------------------------------------------------------------------------
 KEYWORD_SQL = """
-SELECT round((sentence <@> to_bm25query(%(q)s, 'sec8k_sentences_bm25_idx'))::numeric, 2) AS score,
-       ticker, accepted_at::date AS filed, items, sec8k_highlight(sentence, %(q)s) AS sentence
-  FROM sec8k_sentences
- WHERE sentence <@> to_bm25query(%(q)s, 'sec8k_sentences_bm25_idx') < 0
- ORDER BY sentence <@> to_bm25query(%(q)s, 'sec8k_sentences_bm25_idx')
+SELECT round((content <@> to_bm25query(%(q)s, 'sec8k_passages_bm25_idx'))::numeric, 2) AS score,
+       ticker, accepted_at::date AS filed, items, sec8k_highlight(content, %(q)s) AS passage
+  FROM sec8k_passages
+ WHERE content <@> to_bm25query(%(q)s, 'sec8k_passages_bm25_idx') < 0
+ ORDER BY content <@> to_bm25query(%(q)s, 'sec8k_passages_bm25_idx')
  LIMIT %(k)s
 """
 
 # ---------------------------------------------------------------------------
-# Semantic search: step 03's passage search, with your text's vector as
-# %(v)s. The 50 nearest sentences, grouped by passage: each sentence adds
-# 1 / (60 + rank) to its passage's score.
+# Semantic search: step 03's inner query, with your text's vector as %(v)s.
+# Step 03 reads the vector from sec8k_queries with a LATERAL join, so that a
+# mistyped query can't hand PRISM a NULL vector. Here the vector is always the
+# one this script just computed, so the plain ORDER BY is safe.
 # ---------------------------------------------------------------------------
 SEMANTIC_SQL = """
-WITH hits AS (
-  SELECT passage_id, ticker, accepted_at, sentence, distance,
-         row_number() OVER (ORDER BY distance) AS rank
-    FROM (SELECT passage_id, ticker, accepted_at, sentence, embedding <=> %(v)s::vector AS distance
-            FROM sec8k_sentences
-           ORDER BY distance
-           LIMIT 50) p
-)
-SELECT round(sum(1.0 / (60 + rank)), 4)                         AS score,
-       count(*)                                                AS hits,
-       round(min(distance)::numeric, 3)                        AS best,
-       ticker, accepted_at::date                               AS filed,
-       (array_agg(sec8k_preview(sentence, 70) ORDER BY rank))[1] AS sentence
-  FROM hits
- GROUP BY passage_id, ticker, accepted_at
- ORDER BY score DESC, passage_id
+SELECT round((embedding <=> %(v)s::vector)::numeric, 3) AS distance,
+       ticker, accepted_at::date AS filed, items, sec8k_highlight(content, %(q)s) AS passage
+  FROM sec8k_passages
+ ORDER BY embedding <=> %(v)s::vector
  LIMIT %(k)s
 """
 
 # ---------------------------------------------------------------------------
-# Hybrid search: step 04's query. The top 50 sentences of each search; each
-# sentence adds 1 / (60 + rank) to its passage's score (Reciprocal Rank
-# Fusion).
+# Hybrid search: step 04's query. The top 20 of each search, merged with
+# Reciprocal Rank Fusion: each list adds 1 / (60 + rank) for each passage.
 # ---------------------------------------------------------------------------
 HYBRID_SQL = """
 WITH keyword AS (
   SELECT id, row_number() OVER (ORDER BY score) AS rank
-    FROM (SELECT id, sentence <@> to_bm25query(%(q)s, 'sec8k_sentences_bm25_idx') AS score
-            FROM sec8k_sentences
-           WHERE sentence <@> to_bm25query(%(q)s, 'sec8k_sentences_bm25_idx') < 0
+    FROM (SELECT id, content <@> to_bm25query(%(q)s, 'sec8k_passages_bm25_idx') AS score
+            FROM sec8k_passages
+           WHERE content <@> to_bm25query(%(q)s, 'sec8k_passages_bm25_idx') < 0
            ORDER BY score
-           LIMIT 50) k
+           LIMIT 20) k
 ), semantic AS (
   SELECT id, row_number() OVER (ORDER BY distance) AS rank
     FROM (SELECT id, embedding <=> %(v)s::vector AS distance
-            FROM sec8k_sentences
+            FROM sec8k_passages
            ORDER BY distance
-           LIMIT 50) p
-), hits AS (
-  SELECT id, rank, 'keyword'  AS list FROM keyword
-  UNION ALL
-  SELECT id, rank, 'semantic' AS list FROM semantic
+           LIMIT 20) s
+), fused AS (
+  SELECT id,
+         sum(1.0 / (60 + rank))                     AS rrf,
+         min(rank) FILTER (WHERE list = 'keyword')  AS keyword_rank,
+         min(rank) FILTER (WHERE list = 'semantic') AS semantic_rank
+    FROM (SELECT id, rank, 'keyword'  AS list FROM keyword
+          UNION ALL
+          SELECT id, rank, 'semantic' AS list FROM semantic) both_lists
+   GROUP BY id
 )
-SELECT round(sum(1.0 / (60 + h.rank)), 4)          AS score,
-       count(*) FILTER (WHERE h.list = 'keyword')  AS keyword_hits,
-       count(*) FILTER (WHERE h.list = 'semantic') AS semantic_hits,
-       s.ticker, s.accepted_at::date               AS filed,
-       (array_agg(sec8k_highlight(s.sentence, %(q)s) ORDER BY h.rank, h.list, s.id))[1] AS sentence
-  FROM hits h
-  JOIN sec8k_sentences s USING (id)
- GROUP BY s.passage_id, s.ticker, s.accepted_at
- ORDER BY score DESC, s.passage_id
+SELECT round(f.rrf, 4) AS rrf, f.keyword_rank, f.semantic_rank,
+       p.ticker, p.accepted_at::date AS filed, sec8k_highlight(p.content, %(q)s) AS passage
+  FROM fused f
+  JOIN sec8k_passages p USING (id)
+ ORDER BY f.rrf DESC, p.id
  LIMIT %(k)s
 """
 
@@ -139,7 +125,7 @@ def embed_query(text):
 
 
 def connect():
-    """Connect like reset_demo.sh: a .env in this directory, else the repo-root .env, else the shell's PG* variables."""
+    """Connect like reset_demo.sh: a workshop .env, else the repo-root .env, else the shell's PG* variables."""
     for path in (os.path.join(HERE, ".env"), os.path.join(HERE, "..", ".env")):
         if os.path.exists(path):
             load_dotenv(path, override=True)
@@ -181,18 +167,18 @@ def search(conn, text, mode, k):
             print_table("Keyword (BM25, lower score is better)", cur)
         if mode in ("semantic", "all"):
             cur.execute(SEMANTIC_SQL, params)
-            print_table("Semantic, by passage (higher score is better)", cur)
+            print_table("Semantic (cosine distance, lower is closer)", cur)
         if mode in ("hybrid", "all"):
             cur.execute(HYBRID_SQL, params)
-            print_table("Hybrid, by passage (Reciprocal Rank Fusion, higher is better)", cur)
+            print_table("Hybrid (Reciprocal Rank Fusion, higher is better)", cur)
     conn.commit()
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Search the 8-K filings with your own words.")
+    ap = argparse.ArgumentParser(description="Search the 8-K passages with your own words.")
     ap.add_argument("query", nargs="?", help="what to search for; omit it to be asked")
     ap.add_argument("--mode", choices=["all", "keyword", "semantic", "hybrid"], default="all")
-    ap.add_argument("-k", type=int, default=5, help="rows per ranking: sentences for keyword, passages for semantic and hybrid (default 5)")
+    ap.add_argument("-k", type=int, default=5, help="rows per ranking (default 5)")
     args = ap.parse_args()
 
     conn = connect()
